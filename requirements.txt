@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+requests
+feedparser
+youtube-transcript-api
+google-genai
+pydantic
+supabase
