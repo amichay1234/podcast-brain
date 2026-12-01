@@ -72,6 +72,12 @@ class InsightsAndRecs(BaseModel):
     )
 
 
+class KPI(BaseModel):
+    label: str = Field(description="שם קצר של המדד או המספר, למשל: מימון בנקאי מקסימלי")
+    value: str = Field(description="הערך כפי שהוזכר בפרק, כולל יחידה, למשל: 70%-75% או 7,000 ש\"ח")
+    context: str = Field(description="משפט קצר שמסביר למה המספר הזה חשוב או למה הוא מתייחס")
+
+
 class PodcastAnalysis(BaseModel):
     podcast_name: str = Field(description="שם הפודקאסט או הערוץ, למשל: ידע שווה כסף")
     episode_title: str = Field(description="כותרת הפרק המלאה")
@@ -85,6 +91,9 @@ class PodcastAnalysis(BaseModel):
         description="סיכום קצר ומזוקק בסוף הסיכום המפורט ב-3 עד 5 משפטים"
     )
     insights_and_recs: InsightsAndRecs
+    kpis: list[KPI] = Field(
+        description="המספרים, האחוזים והמדדים החשובים ביותר שהוזכרו בפרק (עד 8), לתצוגה כמדדי KPI"
+    )
 
 
 class SummarizeRequest(BaseModel):
@@ -159,7 +168,30 @@ def extract_youtube_text(video_id: str) -> str:
     return text
 
 
-def get_spotify_audio_url(spotify_url: str) -> tuple[str, str]:
+def fetch_youtube_metadata(video_id: str) -> dict:
+    """שולף שם ערוץ וכותרת אמיתיים מ-oEmbed של יוטיוב (בלי מפתח).
+    אם נכשל - מחזיר מילון ריק, והקוד ישתמש במה שהמודל הפיק."""
+    try:
+        res = requests.get(
+            "https://www.youtube.com/oembed",
+            params={
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "format": "json",
+            },
+            timeout=10,
+        )
+        if res.status_code != 200:
+            return {}
+        data = res.json()
+        return {
+            "channel": (data.get("author_name") or "").strip(),
+            "title": (data.get("title") or "").strip(),
+        }
+    except Exception:
+        return {}
+
+
+def get_spotify_audio_url(spotify_url: str) -> tuple[str, str, str]:
     """מאתר את קובץ השמע של פרק מספוטיפיי דרך חיפוש פרקים ב-iTunes.
     אם אין התאמה טובה בכותרת - זורק שגיאה, ולא שומר פרק אחר בטעות."""
     oembed = requests.get(
@@ -195,7 +227,11 @@ def get_spotify_audio_url(spotify_url: str) -> tuple[str, str]:
             "לא נמצאה התאמה מדויקת לפרק ב-RSS ציבורי (ייתכן שהפרק בלעדי לספוטיפיי)"
         )
 
-    return best["episodeUrl"], f"{best.get('collectionName', '')} - {best.get('trackName', '')}"
+    return (
+        best["episodeUrl"],
+        (best.get("collectionName") or "").strip(),
+        (best.get("trackName") or "").strip(),
+    )
 
 
 def download_audio(audio_url: str) -> str:
@@ -256,7 +292,7 @@ def generate_with_retry(contents_payload, prompt_instructions: str, max_retries:
         delay = 2
         for attempt in range(max_retries):
             try:
-                return get_ai_client().models.generate_content(
+                response = get_ai_client().models.generate_content(
                     model=model_name,
                     contents=contents_payload,
                     config=types.GenerateContentConfig(
@@ -266,6 +302,7 @@ def generate_with_retry(contents_payload, prompt_instructions: str, max_retries:
                         temperature=0.2,
                     ),
                 )
+                return response, model_name
             except Exception as e:
                 last_error = e
                 if not _is_transient(e):
@@ -280,8 +317,9 @@ def generate_with_retry(contents_payload, prompt_instructions: str, max_retries:
 PROMPT_INSTRUCTIONS = """
 אתה אנליסט פיננסי בכיר. נתח את תוכן הפודקאסט או הסרטון הבא בעברית מקצועית, ברורה ותכליתית.
 1. ב-detailed_summary: כתוב סיכום ארוך, מפורט ומקיף מאוד המחולק לכותרות משנה (Markdown), שמכסה את כל חלקי הפרק, המספרים, המדדים, הדוגמאות והנימוקים שהוצגו. אל תחסוך בפרטים.
-2. ב-short_summary: כתוב סיכום קצר ומזוקק (שורה תחתונה) ב-3 עד 5 משפטים.
-3. ב-insights_and_recs: חלץ את התובנות המרכזיות (מה המשמעות של הדברים ולמה זה חשוב) ואת ההמלצות/כללי האצבע שעלו בפרק.
+2. ב-short_summary: כתוב סיכום קצר ומזוקק (שורה תחתונה) של 3 עד 5 משפטים קצרים. כל משפט עד כ-25 מילים.
+3. ב-insights_and_recs: חלץ את התובנות המרכזיות (מה המשמעות של הדברים ולמה זה חשוב) ואת ההמלצות/כללי האצבע שעלו בפרק. כל המלצה תנוסח כצעד פעולה קצר וברור.
+4. ב-kpis: חלץ עד 8 מספרים, אחוזים או מדדים חשובים שהוזכרו בפרק בפועל. אל תמציא מספרים שלא נאמרו. לכל אחד תן שם קצר, ערך כפי שנאמר, והסבר קצר להקשר.
 """
 
 
@@ -326,11 +364,18 @@ def summarize_content(
                 video_part = types.Part.from_uri(file_uri=url, mime_type="video/mp4")
                 contents_payload = [video_part, "נתח את הסרטון המצורף."]
 
+            current_stage = "youtube_metadata"
+            yt_meta = fetch_youtube_metadata(video_id)
+            channel_name = yt_meta.get("channel") or None
+            real_title = yt_meta.get("title") or None
+
             current_stage = "gemini_generate_youtube"
-            response = generate_with_retry(contents_payload, PROMPT_INSTRUCTIONS)
+            response, used_model = generate_with_retry(contents_payload, PROMPT_INSTRUCTIONS)
         else:
             current_stage = "spotify_find_audio"
-            audio_url, _ = get_spotify_audio_url(url)
+            audio_url, show_name, episode_name = get_spotify_audio_url(url)
+            channel_name = show_name or None
+            real_title = episode_name or None
 
             current_stage = "spotify_download_audio"
             tmp_path = download_audio(audio_url)
@@ -340,7 +385,7 @@ def summarize_content(
             uploaded_file = wait_until_active(uploaded_file)
 
             current_stage = "gemini_generate_spotify"
-            response = generate_with_retry(
+            response, used_model = generate_with_retry(
                 [uploaded_file, "נתח את קובץ השמע המצורף."], PROMPT_INSTRUCTIONS
             )
 
@@ -350,7 +395,8 @@ def summarize_content(
         result_data = json.loads(response.text)
 
         current_stage = "supabase_upsert_podcast"
-        clean_pod_name = result_data["podcast_name"].strip()
+        # עדיפות לשם הערוץ האמיתי מהמקור; אם אין - מה שהמודל הפיק
+        clean_pod_name = (channel_name or result_data["podcast_name"]).strip()
         pod_res = (
             supabase.table("podcasts")
             .upsert({"name": clean_pod_name}, on_conflict="name")
@@ -359,16 +405,18 @@ def summarize_content(
         podcast_id = pod_res.data[0]["id"]
 
         current_stage = "supabase_insert_episode"
+        final_title = (real_title or result_data["episode_title"]).strip()
         try:
-            supabase.table("episodes").insert(
+            ep_res = supabase.table("episodes").insert(
                 {
                     "podcast_id": podcast_id,
-                    "episode_title": result_data["episode_title"].strip(),
+                    "episode_title": final_title,
                     "source_url": url,
                     "topic_tag": result_data["topic_tag"],
                     "detailed_summary": result_data["detailed_summary"],
                     "short_summary": result_data["short_summary"],
                     "insights_and_recs": result_data["insights_and_recs"],
+                    "kpis": result_data.get("kpis", []),
                 }
             ).execute()
         except Exception as e:
@@ -377,7 +425,44 @@ def summarize_content(
                 return {"status": "already_exists", "message": "הפרק הזה כבר קיים במאגר הסיכומים שלך."}
             raise
 
-        return {"status": "success", "episode": result_data["episode_title"]}
+        # שמירת המלצות כמשימות לביצוע. אם נכשל - הפרק כבר שמור, ולכן לא מפילים את הבקשה.
+        current_stage = "supabase_insert_action_items"
+        action_items_saved = 0
+        action_items_error = None
+        try:
+            episode_id = ep_res.data[0]["id"]
+            recs = [
+                r.strip()
+                for r in result_data["insights_and_recs"].get("chapter_recommendations", [])
+                if isinstance(r, str) and r.strip()
+            ]
+            if recs:
+                supabase.table("action_items").insert(
+                    [{"episode_id": episode_id, "text": r} for r in recs]
+                ).execute()
+                action_items_saved = len(recs)
+        except Exception as e:
+            action_items_error = str(e)
+
+        usage = getattr(response, "usage_metadata", None)
+        tokens = {
+            "input": getattr(usage, "prompt_token_count", None),
+            "output": getattr(usage, "candidates_token_count", None),
+            "thinking": getattr(usage, "thoughts_token_count", None),
+        }
+
+        result = {
+            "status": "success",
+            "episode": final_title,
+            "podcast": clean_pod_name,
+            "model": used_model,
+            "tokens": tokens,
+            "kpis_saved": len(result_data.get("kpis", [])),
+            "action_items_saved": action_items_saved,
+        }
+        if action_items_error:
+            result["action_items_error"] = action_items_error
+        return result
 
     except HTTPException:
         raise
