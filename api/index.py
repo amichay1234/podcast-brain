@@ -48,7 +48,6 @@ class PodcastAnalysis(BaseModel):
 class SummarizeRequest(BaseModel):
     url: str
 
-
 def extract_youtube_text(url: str) -> str:
     parsed = urlparse(url)
     video_id = parse_qs(parsed.query).get("v", [None])[0]
@@ -57,8 +56,23 @@ def extract_youtube_text(url: str) -> str:
     if not video_id:
         raise ValueError("לא הצלחתי לזהות את מזהה הסרטון ביוטיוב")
 
-    transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=["iw", "he", "en"])
-    return " ".join([item["text"] for item in transcript])
+    languages = ["iw", "he", "en"]
+    ytt_api = YouTubeTranscriptApi()
+
+    if hasattr(ytt_api, "fetch"):
+        fetched = ytt_api.fetch(video_id, languages=languages)
+        parts = []
+        for item in fetched:
+            if hasattr(item, "text"):
+                parts.append(item.text)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(item["text"])
+        return " ".join(parts).strip()
+
+    transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=languages)
+    return " ".join(
+        [item["text"] if isinstance(item, dict) else item.text for item in transcript]
+    ).strip()
 
 
 def get_spotify_audio_url(spotify_url: str) -> tuple[str, str]:
