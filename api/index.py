@@ -48,6 +48,7 @@ class PodcastAnalysis(BaseModel):
 class SummarizeRequest(BaseModel):
     url: str
 
+
 def extract_youtube_text(url: str) -> str:
     parsed = urlparse(url)
     video_id = parse_qs(parsed.query).get("v", [None])[0]
@@ -128,10 +129,17 @@ def summarize_content(req: SummarizeRequest):
     tmp_path = None
     try:
         if "youtube.com" in url or "youtu.be" in url:
-            transcript_text = extract_youtube_text(url)
+            try:
+                transcript_text = extract_youtube_text(url)
+                contents_payload = f"{prompt_instructions}\n\nתמלול הפרק:\n{transcript_text}"
+            except Exception:
+                # אם יוטיוב חוסם שליפת תמלול משרת הענן, ננסה להעביר את הלינק ישירות ל-Gemini
+                video_part = types.Part.from_uri(file_uri=url, mime_type="video/mp4")
+                contents_payload = [video_part, prompt_instructions]
+
             response = ai_client.models.generate_content(
                 model="gemini-2.5-flash",
-                contents=f"{prompt_instructions}\n\nתמלול הפרק:\n{transcript_text}",
+                contents=contents_payload,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=PodcastAnalysis,
