@@ -60,20 +60,21 @@ def extract_youtube_text(url: str) -> str:
     languages = ["iw", "he", "en"]
     ytt_api = YouTubeTranscriptApi()
 
-    if hasattr(ytt_api, "fetch"):
-        fetched = ytt_api.fetch(video_id, languages=languages)
-        parts = []
-        for item in fetched:
-            if hasattr(item, "text"):
-                parts.append(item.text)
-            elif isinstance(item, dict) and "text" in item:
-                parts.append(item["text"])
-        return " ".join(parts).strip()
+    if not hasattr(ytt_api, "fetch"):
+        raise RuntimeError("מתודת fetch אינה קיימת בגרסת YouTubeTranscriptApi הנוכחית")
 
-    transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=languages)
-    return " ".join(
-        [item["text"] if isinstance(item, dict) else item.text for item in transcript]
-    ).strip()
+    fetched = ytt_api.fetch(video_id, languages=languages)
+    parts = []
+    for item in fetched:
+        if hasattr(item, "text"):
+            parts.append(item.text)
+        elif isinstance(item, dict) and "text" in item:
+            parts.append(item["text"])
+
+    text = " ".join(parts).strip()
+    if not text:
+        raise ValueError("התקבל תמלול ריק")
+    return text
 
 
 def get_spotify_audio_url(spotify_url: str) -> tuple[str, str]:
@@ -133,7 +134,7 @@ def summarize_content(req: SummarizeRequest):
                 transcript_text = extract_youtube_text(url)
                 contents_payload = f"{prompt_instructions}\n\nתמלול הפרק:\n{transcript_text}"
             except Exception:
-                # אם יוטיוב חוסם שליפת תמלול משרת הענן, ננסה להעביר את הלינק ישירות ל-Gemini
+                # אם יוטיוב חוסם שליפת תמלול משרת הענן, נעביר את הלינק ישירות ל-Gemini
                 video_part = types.Part.from_uri(file_uri=url, mime_type="video/mp4")
                 contents_payload = [video_part, prompt_instructions]
 
