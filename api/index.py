@@ -19,6 +19,7 @@ supabase: Client = create_client(
     os.environ.get("SUPABASE_KEY", "")
 )
 ai_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", ""))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
 
 class InsightsAndRecs(BaseModel):
@@ -139,7 +140,7 @@ def summarize_content(req: SummarizeRequest):
                 contents_payload = [video_part, prompt_instructions]
 
             response = ai_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=contents_payload,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -156,7 +157,7 @@ def summarize_content(req: SummarizeRequest):
 
             uploaded_file = ai_client.files.upload(file=tmp_path)
             response = ai_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=[uploaded_file, prompt_instructions],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
