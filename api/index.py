@@ -19,7 +19,7 @@ supabase: Client = create_client(
     os.environ.get("SUPABASE_KEY", "")
 )
 ai_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY", ""))
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = "gemini-3.8-flash"
 
 
 class InsightsAndRecs(BaseModel):
@@ -115,6 +115,7 @@ def get_spotify_audio_url(spotify_url: str) -> tuple[str, str]:
 @app.post("/api/summarize")
 def summarize_content(req: SummarizeRequest):
     url = req.url.strip()
+    current_stage = "check_duplicate"
 
     # בדיקת כפילויות מול טבלת episodes
     existing = supabase.table("episodes").select("id").eq("source_url", url).execute()
@@ -123,14 +124,15 @@ def summarize_content(req: SummarizeRequest):
 
     prompt_instructions = """
     אתה אנליסט פיננסי בכיר. נתח את תוכן הפודקאסט או הסרטון הבא בעברית מקצועית, ברורה ותכליתית.
-    1. ב-detailed_summary: כתוב סיכום ארוך, מפורט ומקיף מאוד המחולק לכותרות משנה (Markdown), שמכסה את כל חלקי הפרק, המספרים, המדדים, הדוגמאות והנימוקים שהוצגו. אל תחסוך בפרטים.
-    2. ב-short_summary: כתוב סיכום קצר ומזוקק (שורה תחתונה) ב-3 עד 5 משפטים.
-    3. ב-insights_and_recs: חלץ את התובנות המרכזיות (מה המשמעות של הדברים ולמה זה חשוב) ואת ההמלצות/כללי האצבע שעלו בפרק.
+1. ב-detailed_summary: כתוב סיכום ארוך, מפורט ומקיף מאוד המחולק לכותרות משנה (Markdown), שמכסה את כל חלקי הפרק, המספרים, המדדים, הדוגמאות והנימוקים שהוצגו. אל תחסוך בפרטים.
+2. ב-short_summary: כתוב סיכום קצר ומזוקק (שורה תחתונה) ב-3 עד 5 משפטים.
+3. ב-insights_and_recs: חלץ את התובנות המרכזיות (מה המשמעות של הדברים ולמה זה חשוב) ואת ההמלצות/כללי האצבע שעלו בפרק.
     """
 
     tmp_path = None
     try:
         if "youtube.com" in url or "youtu.be" in url:
+            current_stage = "youtube_transcript_or_uri"
             try:
                 transcript_text = extract_youtube_text(url)
                 contents_payload = f"{prompt_instructions}\n\nתמלול הפרק:\n{transcript_text}"
@@ -139,6 +141,7 @@ def summarize_content(req: SummarizeRequest):
                 video_part = types.Part.from_uri(file_uri=url, mime_type="video/mp4")
                 contents_payload = [video_part, prompt_instructions]
 
+            current_stage = "gemini_generate_youtube"
             response = ai_client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents_payload,
@@ -149,6 +152,7 @@ def summarize_content(req: SummarizeRequest):
                 ),
             )
         elif "spotify.com" in url:
+            current_stage = "spotify_fetch_and_upload"
             audio_url, _ = get_spotify_audio_url(url)
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
                 audio_data = requests.get(audio_url, timeout=60).content
@@ -156,6 +160,7 @@ def summarize_content(req: SummarizeRequest):
                 tmp_path = tmp_file.name
 
             uploaded_file = ai_client.files.upload(file=tmp_path)
+            current_stage = "gemini_generate_spotify"
             response = ai_client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=[uploaded_file, prompt_instructions],
@@ -168,8 +173,10 @@ def summarize_content(req: SummarizeRequest):
         else:
             raise HTTPException(status_code=400, detail="כרגע המערכת תומכת בלינקים מיוטיוב ומספוטיפיי")
 
+        current_stage = "parse_gemini_json"
         result_data = json.loads(response.text)
 
+        current_stage = "supabase_upsert_podcast"
         clean_pod_name = result_data["podcast_name"].strip()
         pod_res = (
             supabase.table("podcasts")
@@ -178,6 +185,7 @@ def summarize_content(req: SummarizeRequest):
         )
         podcast_id = pod_res.data[0]["id"]
 
+        current_stage = "supabase_insert_episode"
         supabase.table("episodes").insert(
             {
                 "podcast_id": podcast_id,
@@ -195,7 +203,7 @@ def summarize_content(req: SummarizeRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"stage={current_stage} | error={str(e)}")
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
