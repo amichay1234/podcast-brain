@@ -7,9 +7,12 @@ import tempfile
 import requests
 from difflib import SequenceMatcher
 from urllib.parse import urlparse, parse_qs
-from typing import Optional
+from typing import Optional, Literal
+from uuid import UUID
+from datetime import datetime, timezone
+from collections import Counter
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Depends, Query
 from pydantic import BaseModel, Field
 from youtube_transcript_api import YouTubeTranscriptApi
 from google import genai
@@ -326,15 +329,21 @@ PROMPT_INSTRUCTIONS = """
 # ---------------------------------------------------------------------------
 # ה-endpoint
 # ---------------------------------------------------------------------------
+def verify_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """אימות פשוט: אם הוגדר APP_API_KEY ב-Vercel, חובה לשלוח אותו ב-header בשם X-API-Key.
+    משמש את כל ה-endpoints (כתיבה, קריאה ועדכון)."""
+    if APP_API_KEY:
+        if not x_api_key or not hmac.compare_digest(
+            x_api_key.encode("utf-8"), APP_API_KEY.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="מפתח גישה לא תקין")
+
+
 @app.post("/api/summarize")
 def summarize_content(
     req: SummarizeRequest,
-    x_api_key: Optional[str] = Header(default=None),
+    _auth: None = Depends(verify_api_key),
 ):
-    # אימות פשוט: אם הוגדר APP_API_KEY ב-Vercel, חובה לשלוח אותו ב-header
-    if APP_API_KEY:
-        if not x_api_key or not hmac.compare_digest(x_api_key, APP_API_KEY):
-            raise HTTPException(status_code=401, detail="מפתח גישה לא תקין")
 
     current_stage = "normalize_url"
     tmp_path = None
@@ -478,3 +487,166 @@ def summarize_content(
                 get_ai_client().files.delete(name=uploaded_file.name)
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Endpoints לקריאה ולעדכון (עבור המסך)
+# ---------------------------------------------------------------------------
+EPISODE_LIST_FIELDS = (
+    "id, episode_title, source_url, topic_tag, short_summary, kpis, "
+    "created_at, podcast_id, podcasts(name)"
+)
+
+
+class ActionItemUpdate(BaseModel):
+    status: Literal["todo", "done"]
+
+
+@app.get("/api/episodes")
+def list_episodes(
+    podcast_id: Optional[UUID] = None,
+    topic: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _auth: None = Depends(verify_api_key),
+):
+    """רשימת פרקים (בלי הסיכום המפורט), מהחדש לישן. אפשר לסנן לפי פודקאסט או נושא."""
+    try:
+        q = get_supabase().table("episodes").select(EPISODE_LIST_FIELDS)
+        if podcast_id:
+            q = q.eq("podcast_id", str(podcast_id))
+        if topic:
+            q = q.eq("topic_tag", topic)
+        res = q.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        return {"episodes": res.data, "limit": limit, "offset": offset}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=list_episodes | error={str(e)}")
+
+
+@app.get("/api/episodes/{episode_id}")
+def get_episode(episode_id: UUID, _auth: None = Depends(verify_api_key)):
+    """פרק בודד במלואו, כולל הסיכום המפורט והמשימות שלו."""
+    try:
+        sb = get_supabase()
+        ep = (
+            sb.table("episodes")
+            .select("*, podcasts(name)")
+            .eq("id", str(episode_id))
+            .execute()
+        )
+        if not ep.data:
+            raise HTTPException(status_code=404, detail="הפרק לא נמצא")
+        tasks = (
+            sb.table("action_items")
+            .select("id, text, status, created_at, completed_at")
+            .eq("episode_id", str(episode_id))
+            .order("created_at")
+            .execute()
+        )
+        return {"episode": ep.data[0], "action_items": tasks.data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=get_episode | error={str(e)}")
+
+
+@app.get("/api/podcasts")
+def list_podcasts(_auth: None = Depends(verify_api_key)):
+    """רשימת הפודקאסטים עם מספר הפרקים של כל אחד (לפילוח)."""
+    try:
+        sb = get_supabase()
+        pods = (
+            sb.table("podcasts")
+            .select("id, name, platform, created_at")
+            .order("name")
+            .execute()
+            .data
+        )
+        eps = sb.table("episodes").select("podcast_id").execute().data
+        counts = Counter(e["podcast_id"] for e in eps)
+        for pod in pods:
+            pod["episode_count"] = counts.get(pod["id"], 0)
+        return {"podcasts": pods}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=list_podcasts | error={str(e)}")
+
+
+@app.get("/api/action-items")
+def list_action_items(
+    status: Optional[Literal["todo", "done"]] = None,
+    episode_id: Optional[UUID] = None,
+    _auth: None = Depends(verify_api_key),
+):
+    """רשימת משימות עם שם הפרק והפודקאסט. אפשר לסנן לפי סטטוס או פרק."""
+    try:
+        q = (
+            get_supabase()
+            .table("action_items")
+            .select(
+                "id, text, status, created_at, completed_at, episode_id, "
+                "episodes(episode_title, podcasts(name))"
+            )
+        )
+        if status:
+            q = q.eq("status", status)
+        if episode_id:
+            q = q.eq("episode_id", str(episode_id))
+        res = q.order("created_at", desc=True).execute()
+        return {"action_items": res.data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=list_action_items | error={str(e)}")
+
+
+@app.patch("/api/action-items/{item_id}")
+def update_action_item(
+    item_id: UUID,
+    body: ActionItemUpdate,
+    _auth: None = Depends(verify_api_key),
+):
+    """סימון משימה כבוצעה (done) או החזרה לממתינה (todo)."""
+    try:
+        completed_at = (
+            datetime.now(timezone.utc).isoformat() if body.status == "done" else None
+        )
+        res = (
+            get_supabase()
+            .table("action_items")
+            .update({"status": body.status, "completed_at": completed_at})
+            .eq("id", str(item_id))
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(status_code=404, detail="המשימה לא נמצאה")
+        return {"action_item": res.data[0]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=update_action_item | error={str(e)}")
+
+
+@app.get("/api/stats")
+def get_stats(_auth: None = Depends(verify_api_key)):
+    """נתוני סיכום לדשבורד: פרקים לפי פודקאסט ונושא, והתקדמות משימות."""
+    try:
+        sb = get_supabase()
+        eps = sb.table("episodes").select("id, topic_tag, podcasts(name)").execute().data
+        tasks = sb.table("action_items").select("status").execute().data
+
+        by_podcast = Counter((e.get("podcasts") or {}).get("name", "לא ידוע") for e in eps)
+        by_topic = Counter(e.get("topic_tag") or "לא ידוע" for e in eps)
+
+        done = sum(1 for t in tasks if t["status"] == "done")
+        total = len(tasks)
+        return {
+            "total_episodes": len(eps),
+            "by_podcast": [{"podcast": k, "episodes": v} for k, v in by_podcast.most_common()],
+            "by_topic": [{"topic": k, "episodes": v} for k, v in by_topic.most_common()],
+            "action_items": {
+                "total": total,
+                "todo": total - done,
+                "done": done,
+                "completion_rate": round(100 * done / total, 1) if total else 0,
+            },
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"stage=get_stats | error={str(e)}")
