@@ -650,3 +650,4 @@ def get_stats(_auth: None = Depends(verify_api_key)):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"stage=get_stats | error={str(e)}")
+        # v3
